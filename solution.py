@@ -25,11 +25,11 @@ REPORT_HTML_OUT        = Path("compression_report.html")
 SEGMENTS_JSON_OUT      = Path("segments_kept.json")
 
 PHASH_THRESHOLD        = 0.95   # similarity above this = near-duplicate, discard
-MOTION_KEEP_THRESH     = 0.15   # keep frame if motion exceeds this (no face needed)
-MOTION_DISCARD_THRESH  = 0.05   # definitely discard below this
+MOTION_KEEP_THRESH     = 0.28   # keep frame if motion exceeds this (no face needed)
+MOTION_DISCARD_THRESH  = 0.15   # definitely discard below this
 CONTEXT_EVERY_SEC      = 3      # force-keep one frame every this many seconds
-OUTPUT_FPS             = 12     # frame rate of the output video
-OUTPUT_CRF             = 28     # ffmpeg quality: lower = better quality + larger file
+OUTPUT_FPS             = 37     # frame rate of the output video
+OUTPUT_CRF             = 32     # ffmpeg quality: lower = better quality + larger file
 
 
 # ---------------------------------------------------------------------------
@@ -45,20 +45,34 @@ def compute_phash(frame: np.ndarray) -> str:
     You can use the imagehash library (imagehash.phash) or implement manually.
     TODO: implement
     """
-    # TODO
-    return "0" * 64
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    resized = cv2.resize(gray, (16, 16))
+    resized = np.float32(resized)
+
+    dct = cv2.dct(resized)
+    dct_low = dct[:8, :8]
+
+    mean = np.mean(dct_low)
+    hash_bits = dct_low > mean
+
+    return ''.join(['1' if x else '0' for x in hash_bits.flatten()])
 
 
 def phash_similarity(h1: str, h2: str) -> float:
     """
     Compare two hash strings. Return 1.0 if identical, 0.0 if completely different.
     Formula: 1.0 - (hamming_distance / length)
-    TODO: implement
     """
     if not h1 or not h2 or len(h1) != len(h2):
         return 0.0
-    # TODO
-    return 0.0
+
+    # count positions where bits differ
+    hamming_distance = sum(c1 != c2 for c1, c2 in zip(h1, h2))
+
+    # convert to similarity
+    similarity = 1.0 - (hamming_distance / len(h1))
+
+    return similarity
 
 
 # ---------------------------------------------------------------------------
@@ -74,8 +88,18 @@ def compute_motion_score(prev_gray, curr_gray: np.ndarray) -> float:
     """
     if prev_gray is None:
         return 0.0
-    # TODO
-    return 0.0
+    flow = cv2.calcOpticalFlowFarneback(
+        prev_gray,
+        curr_gray,
+        None,
+        0.5, 2, 9, 2, 3, 1.0,0
+    )
+
+    # convert flow vectors to magnitude
+    magnitude, _ = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+
+    # return average motion
+    return float(np.mean(magnitude))
 
 
 # ---------------------------------------------------------------------------
@@ -86,11 +110,23 @@ def has_face(frame: np.ndarray, cascade) -> bool:
     """
     True if at least one face detected. Use the Haar cascade passed in.
     Equalise histogram on grayscale first for better CCTV detection.
-    TODO: cascade.detectMultiScale — scaleFactor=1.1, minNeighbors=3, minSize=(20,20)
     """
-    # TODO
-    return False
+    # Convert to grayscale
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
+    # Improve contrast (important for CCTV-like videos)
+    gray = cv2.equalizeHist(gray)
+
+    # Detect faces
+    faces = cascade.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=3,
+        minSize=(20, 20)
+    )
+
+    # Return True if any face detected
+    return len(faces) > 0
 
 # ---------------------------------------------------------------------------
 # FRAME KEEP DECISION
@@ -102,20 +138,63 @@ def should_keep_frame(frame: np.ndarray,
                       last_kept_time_sec: float,
                       current_time_sec: float,
                       cascade) -> tuple:
-    """
-    Apply the 5-step decision algorithm from README in order.
-    Return: (keep: bool, reason: str, motion_score: float, face_found: bool)
 
-    Reason strings (use exactly these):
-      'face_detected', 'motion_above_threshold', 'context_frame',
-      'face_and_motion', 'discarded_duplicate', 'discarded_static'
+    # Convert current frame to gray
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    TODO: implement
-    """
-    # TODO
-    return False, "discarded_static", 0.0, False
+    # -------------------------------
+    # Step 1: Duplicate check (pHash)
+    # -------------------------------
+    current_hash = compute_phash(frame)
+    if prev_kept_hash:
+        sim = phash_similarity(current_hash, prev_kept_hash)
+        if sim > PHASH_THRESHOLD:
+            return False, "discarded_duplicate", 0.0, False
 
+    # -------------------------------
+    # Step 2: Motion score
+    # -------------------------------
+    prev_gray = None
+    if prev_frame is not None:
+        prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
 
+    motion = compute_motion_score(prev_gray, gray)
+
+    # -------------------------------
+    # Step 3: Face detection
+    # -------------------------------
+    face = False
+    if frame_idx % 20 == 0:
+        face = has_face(frame, cascade)
+
+    # -------------------------------
+    # Step 4: Face override
+    # -------------------------------
+    if face and motion > MOTION_KEEP_THRESH:
+        return True, "face_and_motion", motion, True
+
+    if face:
+        return True, "face_detected", motion, True
+
+    # -------------------------------
+    # Step 5: Motion rule
+    # -------------------------------
+    if motion > MOTION_KEEP_THRESH:
+        return True, "motion_above_threshold", motion, False
+
+    # -------------------------------
+    # Step 6: Context rule (every 3 sec)
+    # -------------------------------
+    if (current_time_sec - last_kept_time_sec) >= CONTEXT_EVERY_SEC:
+        return True, "context_frame", motion, False
+
+    # -------------------------------
+    # Step 7: Discard static frames
+    # -------------------------------
+    if motion < MOTION_DISCARD_THRESH:
+        return False, "discarded_static", motion, False
+
+    return False, "discarded_static", motion, False
 # ---------------------------------------------------------------------------
 # THUMBNAIL HELPER
 # ---------------------------------------------------------------------------
@@ -145,8 +224,29 @@ def write_frames_to_video(kept_frames: list, output_path: Path,
 
     TODO: implement
     """
-    # TODO
-    pass
+    temp_path = "temp_raw.avi"
+
+    # Step 1: write raw video using OpenCV
+    out = cv2.VideoWriter(
+        temp_path,
+        cv2.VideoWriter_fourcc(*'mp4v'),
+        fps,
+        frame_size
+    )
+
+    for frame in kept_frames:
+        out.write(frame)
+
+    out.release()
+
+    # Step 2: compress using ffmpeg (H.264)
+    subprocess.run(
+    f'"C:\\ffmpeg\\ffmpeg-8.1-essentials_build\\bin\\ffmpeg.exe" -y -i "{temp_path}" -vcodec libx264 -crf {OUTPUT_CRF} -preset fast "{output_path}"',
+    shell=True
+)
+
+    # Step 3: delete temp file
+    Path(temp_path).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -165,8 +265,58 @@ def generate_compression_report(segments: list, stats: dict, output_path: Path):
     No CDN. Inline CSS only. Must work offline.
     TODO: implement
     """
-    # TODO
-    pass
+    html = f"""
+    <html>
+    <head>
+    <title>Compression Report</title>
+    <style>
+    body {{ font-family: Arial; padding: 20px; }}
+    h1 {{ color: #333; }}
+    .grid {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+    .card {{ border: 1px solid #ccc; padding: 10px; width: 220px; }}
+    img {{ width: 100%; }}
+    </style>
+    </head>
+    <body>
+
+    <h1>Video Compression Report</h1>
+
+    <h2>Stats</h2>
+    <p><b>Original Size:</b> {stats['original_size_mb']} MB</p>
+    <p><b>Compressed Size:</b> {stats['compressed_size_mb']} MB</p>
+    <p><b>Reduction:</b> {stats['reduction_pct']}%</p>
+
+    <p><b>Original Duration:</b> {stats['original_duration_sec']} sec</p>
+    <p><b>Compressed Duration:</b> {stats['compressed_duration_sec']} sec</p>
+
+    <p><b>Processing Time:</b> {stats['processing_time_sec']} sec</p>
+
+    <p><b>Frames:</b> {stats['frames_kept']} kept / {stats['frames_original']} total</p>
+
+    <h2>Storyboard</h2>
+
+    <div class="grid">
+    """
+
+    for seg in segments:
+        html += f"""
+        <div class="card">
+            <img src="data:image/jpeg;base64,{seg['thumbnail_b64']}" />
+            <p><b>Segment {seg['segment_id']}</b></p>
+            <p>{seg['start_sec']}s - {seg['end_sec']}s</p>
+            <p>Reason: {seg['reason_kept']}</p>
+        </div>
+        """
+
+    html += """
+    </div>
+
+    </body>
+    </html>
+    """
+
+    with open(output_path, "w") as f:
+        f.write(html)
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +343,6 @@ if __name__ == "__main__":
     kept_frames = []
     segments    = []
     prev_frame  = None
-    prev_gray   = None
     prev_hash   = ""
     last_kept_t = -999.0
     cur_seg     = None
@@ -201,24 +350,38 @@ if __name__ == "__main__":
     disc_stat   = 0
 
     frame_idx = 0
+
     while True:
         ret, frame = cap.read()
         if not ret:
             break
+
+        # 🔥 Balanced frame skipping
+        if frame_idx % 8 != 0:
+            frame_idx += 1
+            continue
+
         ts = frame_idx / fps_in
 
+        # 🔥 Resize for processing
+        frame_small = cv2.resize(frame, (320, 240))
+
         keep, reason, motion, face = should_keep_frame(
-            frame, prev_frame, prev_hash, last_kept_t, ts, cascade
+            frame_small, prev_frame, prev_hash, last_kept_t, ts, cascade
         )
 
         if keep:
             kept_frames.append(frame.copy())
-            prev_hash   = compute_phash(frame)
+
+            # 🔥 IMPORTANT FIX (consistent hashing)
+            prev_hash = compute_phash(frame_small)
+
             last_kept_t = ts
 
-            if cur_seg is None or (ts - cur_seg["end_sec"]) > 2.5:
+            if cur_seg is None or (ts - cur_seg["end_sec"]) > 1.5:
                 if cur_seg:
                     segments.append(cur_seg)
+
                 cur_seg = {
                     "segment_id":            len(segments) + 1,
                     "start_sec":             round(ts, 2),
@@ -230,25 +393,27 @@ if __name__ == "__main__":
                     "thumbnail_b64":         frame_to_b64_thumb(frame),
                 }
             else:
-                cur_seg["end_sec"]               = round(ts, 2)
-                cur_seg["frames_in_segment"]    += 1
+                cur_seg["end_sec"]                = round(ts, 2)
+                cur_seg["frames_in_segment"]     += 1
                 cur_seg["face_count_in_segment"] += 1 if face else 0
+
         else:
             if "duplicate" in reason:
-                disc_dup  += 1
+                disc_dup += 1
             else:
                 disc_stat += 1
 
-        prev_frame = frame
-        prev_gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        prev_frame = frame_small
         frame_idx += 1
 
     if cur_seg:
         segments.append(cur_seg)
+
     cap.release()
 
     print(f"Kept {len(kept_frames)} / {total} frames across {len(segments)} segments")
     print("Writing compressed video ...")
+
     write_frames_to_video(kept_frames, VIDEO_OUT, OUTPUT_FPS, (fw, fh))
 
     comp_mb = VIDEO_OUT.stat().st_size / 1_000_000 if VIDEO_OUT.exists() else 0.0
